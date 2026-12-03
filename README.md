@@ -37,7 +37,23 @@ On Linux the benchmark pins itself to one CPU. Set `UKR_PIN_CPU=<n>` to choose w
 
 ## What is measured
 
-Both implementations run inside the same outer loop over tiles. That loop is a copy of IREE's `iree_uk_mmt4d_using_tile_func`, prefetches included. Every kernel is called through a function pointer with IREE's tile-function signature.
+What comes from IREE, and what doesn't:
+
+| part | where it comes from |
+|---|---|
+| IREE tile functions (the inner loop over K for one `M0 x N0` tile) | IREE's own sources, compiled from `third_party/iree` without changes |
+| ukr-mlir tile functions | generated `.ll` in `kernels/<isa>/` |
+| Outer loop over tiles (`run_mmt4d` in `bench/tile_bench.c`) | rewritten for this benchmark from IREE's `iree_uk_mmt4d_using_tile_func` (`mmt4d.c`); IREE's own copy is not compiled |
+| Packing, unpacking, threading, IREE runtime | not included |
+
+The same outer loop runs both kinds of kernel, through a function pointer with IREE's tile-function signature. Only the tile function changes from one kernel to the next.
+
+The outer loop matches upstream in the loop structure, the three prefetches, the tile-function call and the pointer stepping. It differs in these ways:
+- **f32 only.** Upstream works on `char*` pointers and converts offsets and strides from element bits to bytes, so it can handle any element type. Here the pointers are `float*` and the strides are counted in elements. For f32 both compute the same addresses.
+- **Loop counters** are `iree_uk_index_t` (64-bit) instead of `iree_uk_int32_t`.
+- **No `iree_uk_mmt4d_p` wrapper.** That means no parameter validation, no early return for empty problems, and no tile-function selection; the harness passes the function pointer directly. All three run once per mmt4d call, not once per tile.
+
+A `--shapes` result is therefore the mmt4d compute loop on data that is already packed. It is not the full cost of an mmt4d inside an IREE-compiled model.
 
 **Data layout** (f32, K0 = 1):
 
@@ -101,8 +117,7 @@ third_party/iree/      the IREE ukernel sources the benchmark needs
 
 ## Provenance
 
-- **`generator/`** is ukr-mlir at commit `4be051c` ("new IREE interface settings"). That version has no K-splitting. One feature is ported from a later commit (`adcab79`): the bare-pointer entry `--entry=bare` and the `--name` option in `ukernel_generator.py`. K-splitting and the column-major strided-C epilogue are deliberately left out.
-- **`third_party/iree/src/`** holds 17 files from [IREE](https://github.com/iree-org/iree) at commit `8071457730`, unmodified except for one change. The two `config_<arch>.h` headers were produced from their `.h.in` templates with the `#cmakedefine` lines removed, which leaves the optional fp16/bf16/dotprod paths off; f32 does not use them. IREE is licensed under Apache 2.0 with LLVM exceptions; see `third_party/iree/LICENSE`.
+- **`third_party/iree/src/`** holds 17 files from [IREE](https://github.com/iree-org/iree) at commit `8071457730`, unmodified except for one change. The two `config_<arch>.h` headers were produced from their `.h.in` templates with the `#cmakedefine` lines removed, which leaves the optional fp16/bf16/dotprod paths off; f32 does not use them. IREE is licensed under Apache 2.0 with LLVM exceptions; see `third_party/iree/LICENSE`. IREE's `mmt4d.c` is not one of these files; the benchmark has its own version of its outer loop (see [What is measured](#what-is-measured)).
 
 ## License
 
