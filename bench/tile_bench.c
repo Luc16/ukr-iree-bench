@@ -1,0 +1,538 @@
+// Tile-level comparison of ukr-mlir generated micro-kernels against IREE's
+// hand-written f32 mmt4d tile functions, on arm64 NEON, x86-64 AVX2+FMA or
+// AVX-512.
+//
+// Every kernel runs inside the same outer M1 x N1 loop (a copy of IREE's
+// iree_uk_mmt4d_using_tile_func, prefetches included) and is called through a
+// function pointer with IREE's tile-function signature. The ukr-mlir kernels
+// are called through their bare-pointer entry <name>_tile(out, lhs, rhs, K).
+//
+// Data layout (f32, K0 = 1): LHS panel [K][M0], RHS panel [K][N0], output tile
+// M0 x N0 row-major. IREE's ACCUMULATE flag maps to the ukr-mlir beta = 1
+// kernel, no flag to the beta = 0 kernel.
+//
+// --shapes=MxNxK,... runs whole mmt4d problems instead (mode = the shape): each
+// kernel covers M x N with ceil(M/M0) x ceil(N/N0) tiles (padding included) in
+// the same outer loop, beta = 0 (IREE fuses the fill). GFLOP/s are useful
+// flops, 2*M*N*K / time, so padding counts against a tile. M and N are the
+// mmt4d's: for a matmul IREE runs transposed (N < M), pass N x M x K.
+//
+// Build and run through ./run.sh, which passes the shape lists from config.sh:
+//   -DUKR_ISA_{NEON,AVX2,AVX512}  -DIREE_SUFFIX=<suffix>
+//   -D'IREE_SHAPES(X)=X(1, 8) ...'  -D'UKR_EXTRA_SHAPES(X)=X(8, 12) ...'
+// Results go to stdout as CSV.
+
+#define _GNU_SOURCE
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
+
+#include "iree/builtins/ukernel/mmt4d_internal.h"
+
+#if !defined(IREE_SUFFIX) || !defined(IREE_SHAPES) || !defined(UKR_EXTRA_SHAPES)
+#error "build through run.sh (IREE_SUFFIX, IREE_SHAPES and UKR_EXTRA_SHAPES come from config.sh)"
+#endif
+
+#if defined(UKR_ISA_AVX512)
+#include <immintrin.h>
+#define ISA_NAME "AVX-512"
+#elif defined(UKR_ISA_AVX2)
+#include <immintrin.h>
+#define ISA_NAME "AVX2"
+#elif defined(UKR_ISA_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#define ISA_NAME "NEON"
+#else
+#error "unsupported target: define UKR_ISA_NEON (on aarch64), UKR_ISA_AVX2 or UKR_ISA_AVX512"
+#endif
+
+// ------------------------------------------------------------
+// IREE tile functions (runtime/src/iree/builtins/ukernel/arch/<arch>)
+// ------------------------------------------------------------
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+#define IREE_FN(M0, N0) \
+  CAT(iree_uk_mmt4d_tile_f32f32f32_##M0##x##N0##x1_, IREE_SUFFIX)
+#define DECLARE_IREE(M0, N0) IREE_UK_MMT4D_TILE_FUNC_DECL(IREE_FN(M0, N0))
+IREE_SHAPES(DECLARE_IREE)
+
+// ------------------------------------------------------------
+// ukr-mlir kernels (kernels/<isa>/ukr_<M0>x<N0>_b{0,1}.ll)
+// ------------------------------------------------------------
+typedef void ukr_bare_t(float *out, const float *lhs, const float *rhs, int64_t k);
+
+#define UKR_SHAPES(X) IREE_SHAPES(X) UKR_EXTRA_SHAPES(X)
+
+#define DECLARE_UKR(M0, N0)                       \
+  extern ukr_bare_t ukr_##M0##x##N0##_b0_tile;    \
+  extern ukr_bare_t ukr_##M0##x##N0##_b1_tile;
+UKR_SHAPES(DECLARE_UKR)
+
+// alpha = 1, beta in {0, 1} chosen from the flag, no edges.
+#define DEFINE_UKR_TILE(M0, N0)                                         \
+  static void ukr_tile_##M0##x##N0(void *IREE_UK_RESTRICT out,          \
+                                   const void *IREE_UK_RESTRICT lhs,    \
+                                   const void *IREE_UK_RESTRICT rhs,    \
+                                   const iree_uk_mmt4d_params_t *p) {   \
+    if (p->flags & IREE_UK_FLAG_MMT4D_ACCUMULATE)                       \
+      ukr_##M0##x##N0##_b1_tile(out, lhs, rhs, p->K);                   \
+    else                                                                \
+      ukr_##M0##x##N0##_b0_tile(out, lhs, rhs, p->K);                   \
+  }
+UKR_SHAPES(DEFINE_UKR_TILE)
+
+typedef struct {
+  const char *impl;
+  int M0, N0;
+  iree_uk_mmt4d_tile_func_t fn;
+} kernel_t;
+
+#define KERNELS_MATCHED(M0, N0)                 \
+  {"iree", M0, N0, IREE_FN(M0, N0)},            \
+  {"ukr", M0, N0, ukr_tile_##M0##x##N0},
+#define KERNELS_EXTRA(M0, N0) {"ukr", M0, N0, ukr_tile_##M0##x##N0},
+
+static const kernel_t kKernels[] = {
+    IREE_SHAPES(KERNELS_MATCHED)
+    UKR_EXTRA_SHAPES(KERNELS_EXTRA)
+};
+#define NUM_KERNELS ((int)(sizeof(kKernels) / sizeof(kKernels[0])))
+
+// ------------------------------------------------------------
+// Outer loop: copy of iree_uk_mmt4d_using_tile_func (mmt4d.c), f32 only.
+// ------------------------------------------------------------
+static void run_mmt4d(const iree_uk_mmt4d_params_t *p,
+                      iree_uk_mmt4d_tile_func_t tile_func) {
+  float *out_tile_row = (float *)p->out_buffer + p->out_offset;
+  const float *lhs_panel = (const float *)p->lhs_buffer + p->lhs_offset;
+  const float *rhs_panel_start = (const float *)p->rhs_buffer + p->rhs_offset;
+  const int out_tile_size = p->M0 * p->N0;
+  for (iree_uk_index_t i = 0; i < p->M; ++i) {
+    float *out_tile = out_tile_row;
+    const float *rhs_panel = rhs_panel_start;
+    IREE_UK_PREFETCH_RW(out_tile_row, IREE_UK_PREFETCH_LOCALITY_L3);
+    IREE_UK_PREFETCH_RO(lhs_panel, IREE_UK_PREFETCH_LOCALITY_L1);
+    IREE_UK_PREFETCH_RO(rhs_panel, IREE_UK_PREFETCH_LOCALITY_L1);
+    for (iree_uk_index_t j = 0; j < p->N; ++j) {
+      tile_func(out_tile, lhs_panel, rhs_panel, p);
+      out_tile += out_tile_size;
+      rhs_panel += p->rhs_stride0;
+    }
+    out_tile_row += p->out_stride0;
+    lhs_panel += p->lhs_stride0;
+  }
+}
+
+static iree_uk_mmt4d_params_t make_params(const kernel_t *k, int M1, int N1,
+                                          int K, int accumulate, float *lhs,
+                                          float *rhs, float *out) {
+  iree_uk_mmt4d_params_t p = {0};
+  p.lhs_buffer = lhs;
+  p.lhs_stride0 = (iree_uk_index_t)K * k->M0;
+  p.rhs_buffer = rhs;
+  p.rhs_stride0 = (iree_uk_index_t)K * k->N0;
+  p.out_buffer = out;
+  p.out_stride0 = (iree_uk_index_t)N1 * k->M0 * k->N0;
+  p.M = M1;
+  p.N = N1;
+  p.K = K;
+  p.M0 = k->M0;
+  p.N0 = k->N0;
+  p.K0 = 1;
+  p.flags = IREE_UK_FLAG_MMT4D_TYPE_F32F32F32 |
+            (accumulate ? IREE_UK_FLAG_MMT4D_ACCUMULATE : 0);
+  return p;
+}
+
+// ------------------------------------------------------------
+// Correctness: small integer values so every sum is exact in f32.
+// With accumulate off the output starts as NaN, so a kernel that reads it fails.
+// ------------------------------------------------------------
+static int check_kernel(const kernel_t *k, int K, int accumulate) {
+  const int M1 = 2, N1 = 3, M0 = k->M0, N0 = k->N0;
+  size_t nl = (size_t)M1 * K * M0, nr = (size_t)N1 * K * N0,
+         no = (size_t)M1 * N1 * M0 * N0;
+  float *lhs = malloc(nl * sizeof(float)), *rhs = malloc(nr * sizeof(float));
+  float *out = malloc(no * sizeof(float)), *ref = malloc(no * sizeof(float));
+  for (size_t i = 0; i < nl; i++) lhs[i] = (float)((int)(i * 7 % 9) - 4);
+  for (size_t i = 0; i < nr; i++) rhs[i] = (float)((int)(i * 5 % 9) - 4);
+  for (size_t i = 0; i < no; i++) {
+    out[i] = accumulate ? (float)((int)(i % 13) - 6) : NAN;
+    ref[i] = accumulate ? out[i] : 0.0f;
+  }
+  for (int i1 = 0; i1 < M1; i1++)
+    for (int j1 = 0; j1 < N1; j1++)
+      for (int i = 0; i < M0; i++)
+        for (int j = 0; j < N0; j++) {
+          float s = 0;
+          for (int kk = 0; kk < K; kk++)
+            s += lhs[((size_t)i1 * K + kk) * M0 + i] *
+                 rhs[((size_t)j1 * K + kk) * N0 + j];
+          ref[((size_t)(i1 * N1 + j1) * M0 + i) * N0 + j] += s;
+        }
+  iree_uk_mmt4d_params_t p = make_params(k, M1, N1, K, accumulate, lhs, rhs, out);
+  run_mmt4d(&p, k->fn);
+  int bad = 0;
+  for (size_t i = 0; i < no; i++) bad += !(out[i] == ref[i]);
+  if (bad)
+    fprintf(stderr, "FAIL %s %dx%d K=%d acc=%d: %d/%zu wrong elements\n",
+            k->impl, M0, N0, K, accumulate, bad, no);
+  free(lhs); free(rhs); free(out); free(ref);
+  return bad != 0;
+}
+
+// ------------------------------------------------------------
+// Timing
+// ------------------------------------------------------------
+static double now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return ts.tv_sec * 1e9 + ts.tv_nsec;
+}
+
+static int cmp_double(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+// FMA throughput with enough independent accumulators to hide the latency.
+// The multiplicands rotate over 2 x 2 registers: on Apple M4, FMAs that all
+// share the same two source registers do not reach full throughput.
+// The volatile seed stops clang from rematerializing the constant operands
+// inside the loop, which would compete with the FMAs for the pipes.
+// NEON: 4 pipes x 4 cycles -> 20 accumulators. x86 (2 ports x 4 cycles = 8
+// chains needed): 12 accumulators, so 12 + 4 operands fit in 16 ymm registers.
+#if defined(UKR_ISA_AVX512)
+#define PEAK_ACCS 16
+#define VLANES 16
+typedef __m512 vec_t;
+#define VDUP(x) _mm512_set1_ps(x)
+#define VFMA(acc, a, b) _mm512_fmadd_ps(a, b, acc)
+#define VADD(a, b) _mm512_add_ps(a, b)
+#define VSUM(v) _mm512_reduce_add_ps(v)
+#elif defined(UKR_ISA_AVX2)
+#define PEAK_ACCS 12
+#define VLANES 8
+typedef __m256 vec_t;
+#define VDUP(x) _mm256_set1_ps(x)
+#define VFMA(acc, a, b) _mm256_fmadd_ps(a, b, acc)
+#define VADD(a, b) _mm256_add_ps(a, b)
+static inline float VSUM(__m256 v) {
+  float t[8];
+  _mm256_storeu_ps(t, v);
+  return t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+}
+#else
+#define PEAK_ACCS 20
+#define VLANES 4
+typedef float32x4_t vec_t;
+#define VDUP(x) vdupq_n_f32(x)
+#define VFMA(acc, a, b) vfmaq_f32(acc, a, b)
+#define VADD(a, b) vaddq_f32(a, b)
+#define VSUM(v) vaddvq_f32(v)
+#endif
+static double measure_peak_gflops(double seconds) {
+  static volatile float seed = 1e-3f;
+  vec_t acc[PEAK_ACCS], a[2], b[2];
+  for (int i = 0; i < PEAK_ACCS; i++) acc[i] = VDUP((float)i);
+  for (int i = 0; i < 2; i++) {
+    a[i] = VDUP(1.0f - seed * (i + 1));
+    b[i] = VDUP(seed * (i + 1));
+  }
+  const long inner = 1 << 16;
+  long iters = 0;
+  double t0 = now_ns(), t1;
+  do {
+    for (long it = 0; it < inner; it++) {
+#pragma clang loop unroll(full)
+      for (int i = 0; i < PEAK_ACCS; i++)
+        acc[i] = VFMA(acc[i], a[i & 1], b[(i >> 1) & 1]);
+    }
+    iters += inner;
+    t1 = now_ns();
+  } while (t1 - t0 < seconds * 1e9);
+  vec_t s = acc[0];
+  for (int i = 1; i < PEAK_ACCS; i++) s = VADD(s, acc[i]);
+  volatile float sink = VSUM(s);
+  (void)sink;
+  return (double)iters * PEAK_ACCS * VLANES * 2 / (t1 - t0);
+}
+
+// A benchmark case: the same (K, mode, accumulate) for every kernel.
+// Modes:
+//   hot  - one tile (M1 = N1 = 1) called repeatedly: operands stay in L1.
+//   warm - one M1 x N1 = 8 x 8 problem called repeatedly: mostly L1/L2.
+//   cold - cycle through 8 x 8 problems spread over a large arena, so every
+//          call starts with its panels out of cache.
+typedef struct {
+  const char *mode;
+  int M1, N1;
+} bench_mode_t;
+
+static const bench_mode_t kModes[] = {{"hot", 1, 1}, {"warm", 8, 8}, {"cold", 8, 8}};
+
+typedef struct {
+  const kernel_t *k;
+  int nprob;
+  size_t lhs_n, rhs_n, out_n, prob_n;  // floats
+  long calls_per_sample;
+  double *samples;  // GFLOP/s
+} run_t;
+
+static float *g_arena;
+static size_t g_arena_n;  // floats
+
+static iree_uk_mmt4d_params_t problem_params(const run_t *r, const bench_mode_t *m,
+                                             int K, int acc, int idx) {
+  float *base = g_arena + (size_t)idx * r->prob_n;
+  return make_params(r->k, m->M1, m->N1, K, acc, base, base + r->lhs_n,
+                     base + r->lhs_n + r->rhs_n);
+}
+
+static double time_calls(run_t *r, const bench_mode_t *m, int K, int acc,
+                         long calls, int *next) {
+  double t0 = now_ns();
+  for (long c = 0; c < calls; c++) {
+    iree_uk_mmt4d_params_t p = problem_params(r, m, K, acc, *next);
+    run_mmt4d(&p, r->k->fn);
+    if (++*next == r->nprob) *next = 0;
+  }
+  return now_ns() - t0;
+}
+
+static void usage(const char *argv0) {
+  fprintf(stderr,
+          "Usage: %s [--k=64,256,1024] [--modes=hot,warm,cold] [--reps=15]\n"
+          "          [--sample-ms=20] [--arena-mb=256] [--check-only]\n"
+          "          [--shapes=MxNxK,...] [--kernels=impl:M0xN0,...]\n",
+          argv0);
+  exit(1);
+}
+
+static int parse_list(const char *s, int *out, int max) {
+  int n = 0;
+  while (*s && n < max) {
+    out[n++] = atoi(s);
+    while (*s && *s != ',') s++;
+    if (*s == ',') s++;
+  }
+  return n;
+}
+
+// --kernels filter: comma-separated impl:M0xN0, e.g. "iree:16x16,ukr:12x32".
+static int kernel_selected(const kernel_t *k, const char *list) {
+  if (!list) return 1;
+  char name[64];
+  snprintf(name, sizeof name, "%s:%dx%d", k->impl, k->M0, k->N0);
+  size_t n = strlen(name);
+  for (const char *p = list; (p = strstr(p, name)); p += n)
+    if ((p == list || p[-1] == ',') && (p[n] == ',' || p[n] == 0)) return 1;
+  return 0;
+}
+
+// Whole-problem mode: see the header comment.
+static void run_shapes(const char *shapes, const int *sel, int nsel, int reps,
+                       int warmup_reps, double sample_ms, double peak) {
+  const char *s = shapes;
+  while (*s) {
+    long M = 0, N = 0, K = 0;
+    if (sscanf(s, "%ldx%ldx%ld", &M, &N, &K) != 3) {
+      fprintf(stderr, "bad shape: %s\n", s);
+      exit(1);
+    }
+    char mode[64];
+    snprintf(mode, sizeof mode, "%ldx%ldx%ld", M, N, K);
+    iree_uk_mmt4d_params_t params[NUM_KERNELS];
+    float *bufs[NUM_KERNELS];
+    long calls[NUM_KERNELS];
+    double *samples[NUM_KERNELS];
+    for (int si = 0; si < nsel; si++) {
+      const kernel_t *k = &kKernels[sel[si]];
+      int M1 = (int)((M + k->M0 - 1) / k->M0), N1 = (int)((N + k->N0 - 1) / k->N0);
+      size_t nl = (size_t)M1 * K * k->M0, nr = (size_t)N1 * K * k->N0,
+             no = (size_t)M1 * N1 * k->M0 * k->N0;
+      size_t nl_al = (nl + 15) & ~(size_t)15, nr_al = (nr + 15) & ~(size_t)15;
+      float *b = aligned_alloc(64, ((nl_al + nr_al + no + 15) & ~(size_t)15) * sizeof(float));
+      for (size_t i = 0; i < nl_al + nr_al + no; i++) b[i] = (float)((int)(i % 7) - 3) * 0.125f;
+      bufs[si] = b;
+      params[si] = make_params(k, M1, N1, (int)K, 0, b, b + nl_al, b + nl_al + nr_al);
+      long c = 1;
+      double t;
+      for (;;) {
+        double t0 = now_ns();
+        for (long i = 0; i < c; i++) run_mmt4d(&params[si], k->fn);
+        t = now_ns() - t0;
+        if (t >= sample_ms * 1e6 / 4) break;
+        c *= 2;
+      }
+      calls[si] = (long)(c * sample_ms * 1e6 / t) + 1;
+      samples[si] = malloc(sizeof(double) * reps);
+    }
+    double flops = 2.0 * M * N * K;
+    for (int r = -warmup_reps; r < reps; r++)
+      for (int si = 0; si < nsel; si++) {
+        const kernel_t *k = &kKernels[sel[si]];
+        double t0 = now_ns();
+        for (long i = 0; i < calls[si]; i++) run_mmt4d(&params[si], k->fn);
+        double t = now_ns() - t0;
+        if (r >= 0) samples[si][r] = flops * calls[si] / t;
+      }
+    for (int si = 0; si < nsel; si++) {
+      const kernel_t *k = &kKernels[sel[si]];
+      double *v = samples[si], dev[256];
+      qsort(v, reps, sizeof(double), cmp_double);
+      double med = v[reps / 2];
+      for (int r = 0; r < reps && r < 256; r++) dev[r] = fabs(v[r] - med);
+      qsort(dev, reps < 256 ? reps : 256, sizeof(double), cmp_double);
+      printf("%s,%d,%d,%ld,0,%s,%ld,%ld,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f\n", k->impl,
+             k->M0, k->N0, K, mode, (long)params[si].M, (long)params[si].N, med,
+             v[0], v[reps - 1], 100.0 * dev[reps / 2] / med, 100.0 * med / peak, peak);
+      fflush(stdout);
+      free(samples[si]);
+      free(bufs[si]);
+    }
+    while (*s && *s != ',') s++;
+    if (*s == ',') s++;
+  }
+}
+
+int main(int argc, char **argv) {
+  int ks[16] = {64, 256, 1024}, nk = 3;
+  const char *modes = "hot,warm,cold";
+  int reps = 15, warmup_reps = 2, check_only = 0;
+  const char *shapes = NULL, *kernels = NULL;
+  double sample_ms = 20;
+  size_t arena_mb = 256;
+  for (int i = 1; i < argc; i++) {
+    if (!strncmp(argv[i], "--k=", 4)) nk = parse_list(argv[i] + 4, ks, 16);
+    else if (!strncmp(argv[i], "--modes=", 8)) modes = argv[i] + 8;
+    else if (!strncmp(argv[i], "--reps=", 7)) reps = atoi(argv[i] + 7);
+    else if (!strncmp(argv[i], "--sample-ms=", 12)) sample_ms = atof(argv[i] + 12);
+    else if (!strncmp(argv[i], "--arena-mb=", 11)) arena_mb = atol(argv[i] + 11);
+    else if (!strcmp(argv[i], "--check-only")) check_only = 1;
+    else if (!strncmp(argv[i], "--shapes=", 9)) shapes = argv[i] + 9;
+    else if (!strncmp(argv[i], "--kernels=", 10)) kernels = argv[i] + 10;
+    else usage(argv[0]);
+  }
+
+#ifdef __APPLE__
+  // macOS cannot pin threads; the highest QoS keeps us on a performance core.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+  // Pin to one CPU: UKR_PIN_CPU if set, else the first CPU we may run on.
+  {
+    cpu_set_t set;
+    int cpu = -1;
+    if (getenv("UKR_PIN_CPU")) cpu = atoi(getenv("UKR_PIN_CPU"));
+    else if (!sched_getaffinity(0, sizeof(set), &set))
+      for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &set)) { cpu = c; break; }
+    if (cpu >= 0) {
+      CPU_ZERO(&set);
+      CPU_SET(cpu, &set);
+      if (sched_setaffinity(0, sizeof(set), &set))
+        perror("sched_setaffinity");
+      else
+        fprintf(stderr, "pinned to cpu %d\n", cpu);
+    }
+  }
+#endif
+
+  int fails = 0;
+  for (int i = 0; i < NUM_KERNELS; i++)
+    for (int acc = 0; acc <= 1; acc++) {
+      fails += check_kernel(&kKernels[i], 37, acc);
+      for (int ki = 0; ki < nk; ki++) fails += check_kernel(&kKernels[i], ks[ki], acc);
+    }
+  if (fails) {
+    fprintf(stderr, "%d correctness failures, not benchmarking.\n", fails);
+    return 1;
+  }
+  fprintf(stderr, "correctness: all %d kernels ok\n", NUM_KERNELS);
+  if (check_only) return 0;
+
+  measure_peak_gflops(0.3);  // ramp the clock up
+  double peak = measure_peak_gflops(0.5);
+  fprintf(stderr, "measured %s f32 FMA peak: %.1f GFLOP/s\n", ISA_NAME, peak);
+
+  int sel[NUM_KERNELS], nsel = 0;
+  for (int i = 0; i < NUM_KERNELS; i++)
+    if (kernel_selected(&kKernels[i], kernels)) sel[nsel++] = i;
+  if (!nsel) {
+    fprintf(stderr, "--kernels matched no kernel\n");
+    return 1;
+  }
+
+  g_arena_n = arena_mb << 18;
+  g_arena = aligned_alloc(64, g_arena_n * sizeof(float));
+  for (size_t i = 0; i < g_arena_n; i++) g_arena[i] = (float)((int)(i % 7) - 3) * 0.125f;
+
+  printf("impl,M0,N0,K,accumulate,mode,M1,N1,median_gflops,min_gflops,"
+         "max_gflops,mad_pct,peak_pct,peak_gflops\n");
+  if (shapes) {
+    run_shapes(shapes, sel, nsel, reps, warmup_reps, sample_ms, peak);
+    return 0;
+  }
+
+  run_t runs[NUM_KERNELS];
+  for (size_t mi = 0; mi < sizeof(kModes) / sizeof(kModes[0]); mi++) {
+    const bench_mode_t *m = &kModes[mi];
+    if (!strstr(modes, m->mode)) continue;
+    for (int ki = 0; ki < nk; ki++) {
+      int K = ks[ki];
+      for (int acc = 0; acc <= 1; acc++) {
+        // Calibrate each kernel so one sample takes about sample_ms.
+        for (int i = 0; i < nsel; i++) {
+          run_t *r = &runs[i];
+          r->k = &kKernels[sel[i]];
+          r->lhs_n = (size_t)m->M1 * K * r->k->M0;
+          r->rhs_n = (size_t)m->N1 * K * r->k->N0;
+          r->out_n = (size_t)m->M1 * m->N1 * r->k->M0 * r->k->N0;
+          r->prob_n = (r->lhs_n + r->rhs_n + r->out_n + 15) & ~(size_t)15;
+          r->nprob = strcmp(m->mode, "cold") ? 1 : (int)(g_arena_n / r->prob_n);
+          int next = 0;
+          long calls = 1;
+          double t;
+          while ((t = time_calls(r, m, K, acc, calls, &next)) < sample_ms * 1e6 / 4)
+            calls *= 2;
+          r->calls_per_sample = (long)(calls * sample_ms * 1e6 / t) + 1;
+          r->samples = malloc(sizeof(double) * reps);
+        }
+        // Round-robin samples so clock or thermal drift hits every kernel alike.
+        int next[NUM_KERNELS] = {0};
+        for (int s = -warmup_reps; s < reps; s++)
+          for (int i = 0; i < nsel; i++) {
+            run_t *r = &runs[i];
+            double t = time_calls(r, m, K, acc, r->calls_per_sample, &next[i]);
+            double flops = 2.0 * r->k->M0 * r->k->N0 * K * m->M1 * m->N1 *
+                           r->calls_per_sample;
+            if (s >= 0) r->samples[s] = flops / t;
+          }
+        for (int i = 0; i < nsel; i++) {
+          run_t *r = &runs[i];
+          double *v = r->samples, dev[256];
+          qsort(v, reps, sizeof(double), cmp_double);
+          double med = v[reps / 2];
+          for (int s = 0; s < reps && s < 256; s++) dev[s] = fabs(v[s] - med);
+          qsort(dev, reps < 256 ? reps : 256, sizeof(double), cmp_double);
+          printf("%s,%d,%d,%d,%d,%s,%d,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f\n",
+                 r->k->impl, r->k->M0, r->k->N0, K, acc, m->mode, m->M1, m->N1,
+                 med, v[0], v[reps - 1], 100.0 * dev[reps / 2] / med,
+                 100.0 * med / peak, peak);
+          fflush(stdout);
+          free(r->samples);
+        }
+      }
+    }
+  }
+  free(g_arena);
+  return 0;
+}
